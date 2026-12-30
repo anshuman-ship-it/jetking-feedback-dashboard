@@ -33,6 +33,18 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from ae_pdf import build_observation_pdf, pdf_file_name
+
+# Who sees the "Download as PDF" box under Auditor observations: the three AE
+# evaluators (Master_Auditors tab of the Academic_Excellence sheet) plus
+# Anshuman. To change it, edit this set — nothing else needs touching.
+AE_PDF_EMAILS = {
+    "dhruti@jetking.com",         # Dhruti Shah
+    "kilachand@jetking.com",      # KC
+    "ho.ailearning@jetking.com",  # Vishal Prasad
+    "anshuman@jetking.com",
+}
+
 OTHER_PREFIX = "other"  # "Other – trainer not in this list"
 
 BEHAVIOUR_Q = [
@@ -163,11 +175,18 @@ def prepare_ae_raw(raw_df, mentor_prefix):
     # Course Name changed from typed text to a dropdown on 24 Nov 2026, which
     # leaves two "Course Name" columns in the sheet (pandas reads the second
     # as "Course Name.1"). Use whichever one is filled in, newest first.
-    course_cols = [c for c in df.columns
-                   if _norm(c) == _norm(COURSE_COL) or _norm(c).startswith(_norm(COURSE_COL) + ".")]
-    if len(course_cols) > 1 and len(df):
-        df[COURSE_COL] = df.apply(
-            lambda r: next((v for v in (_clean(r.get(c)) for c in reversed(course_cols)) if v), ""), axis=1)
+    # (Also covers "Course Name 2", the name the sheet now uses for it.)
+    course_cols = [c for c in df.columns if _norm(c).startswith(_norm(COURSE_COL))]
+    other_course_col = _find_col(df, "selected", "others", "course")
+    if len(df) and (len(course_cols) > 1 or other_course_col):
+        def pick_course(r):
+            v = next((v for v in (_clean(r.get(c)) for c in reversed(course_cols)) if v), "")
+            # "Others" in the dropdown -> use the course name typed in the
+            # follow-up question (added 28 Dec 2026), when there is one.
+            if _norm(v) in ("others", "other") and other_course_col:
+                v = _clean(r.get(other_course_col)) or v
+            return v
+        df[COURSE_COL] = df.apply(pick_course, axis=1)
     df[MERGED_AUDITOR_COL] = df[auditor_col].map(_clean) if auditor_col else ""
     return df
 
@@ -409,7 +428,7 @@ def _render_form(h, key_prefix, cfg):
                     matrix, code_text = h.mentor_question_matrix(filt_q, cat, qmap)
                     h.heatmap_chart(matrix, code_text)
 
-    _render_observations(h, key_prefix, df, filt_resp)
+    _render_observations(h, key_prefix, df, filt_resp, cfg)
 
     st.caption(
         f"Data refreshes automatically every {h.CACHE_TTL_SECONDS // 60} minutes, "
@@ -488,8 +507,9 @@ def _render_comparison(h, key_prefix, cfg, ae_resp, ae_q, centre_sel):
                 st.caption("Gap = auditor minus students. Negative means the auditor rated lower.")
 
 
-def _render_observations(h, key_prefix, df, filt_resp):
+def _render_observations(h, key_prefix, df, filt_resp, cfg):
     rows = []
+    raw_idx = []
     for _, r in filt_resp.sort_values("date", ascending=False).iterrows():
         raw = df.loc[r["_raw_index"]]
         text = _clean(raw.get(COMMENT_COL))
@@ -502,20 +522,68 @@ def _render_observations(h, key_prefix, df, filt_resp):
         row["Overall"] = f"{r['avg']:.2f}"
         row["Observations"] = text or "—"
         rows.append(row)
+        raw_idx.append(r["_raw_index"])
     if not rows:
         return
     h.section_header("📝", "Auditor observations")
     only_low = st.checkbox("Only show observations scoring below 3/5", key=f"{key_prefix}_obs_low")
     table = pd.DataFrame(rows)
+    table["_raw_index"] = raw_idx
     if only_low:
         table = table[pd.to_numeric(table["Overall"], errors="coerce") < 3]
     if table.empty:
         st.caption("No observations in the current selection.")
         return
+    if st.session_state.get("email") in AE_PDF_EMAILS:
+        _render_pdf_download(key_prefix, df, table, cfg)
+    shown = table.drop(columns=["_raw_index"])
     st.download_button(
         "⬇️ Download observations (CSV)",
-        data=table.to_csv(index=False).encode("utf-8"),
+        data=shown.to_csv(index=False).encode("utf-8"),
         file_name=f"{key_prefix}_observations.csv", mime="text/csv",
         key=f"{key_prefix}_obs_download",
     )
-    h.render_wrapped_table(table)
+    h.render_wrapped_table(shown)
+
+
+def _is_new_trainer(raw, mentor_prefix):
+    """True when the auditor picked "Other – trainer not in this list"."""
+    for c, v in raw.items():
+        if _norm(c).startswith(mentor_prefix) and _clean(v):
+            return _norm(v).startswith(OTHER_PREFIX)
+    return True  # no per-centre trainer column filled: typed name only
+
+
+def _render_pdf_download(key_prefix, df, table, cfg):
+    """One observation at a time, as the printable class observation report
+    (see ae_pdf.py). Lists the same observations as the table below, newest
+    first, so the filters above narrow it down."""
+    with st.container(border=True):
+        st.markdown("**📄 Download an observation as PDF**")
+        labels = {
+            i: f"{r['Date'] or 'No date'} · {r['Trainer'] or 'Unnamed trainer'} · {r['Centre']}"
+               f" · by {r['Auditor'] or 'unknown'} · {r['Overall']}/5"
+            for i, r in table.iterrows()
+        }
+        pick = st.selectbox("Observation", list(labels), format_func=labels.get,
+                            key=f"{key_prefix}_pdf_pick")
+        r = table.loc[pick]
+        raw = df.loc[r["_raw_index"]]
+        is_tech = cfg["mentor_prefix"].startswith("technical")
+        try:
+            pdf = build_observation_pdf(
+                raw, cfg["qmap"],
+                trainer=r["Trainer"], centre=r["Centre"], auditor=r["Auditor"],
+                course=r["Course"], batch=r["Batch"],
+                cat1_title="Technical" if is_tech else "Session",
+                form_label=("Technical" if is_tech else "Employability (PD)") + " class observation",
+                new_trainer=_is_new_trainer(raw, cfg["mentor_prefix"]),
+            )
+        except Exception as e:  # never let one odd row break the whole tab
+            st.error(f"Couldn't build the PDF for this observation: {e}")
+            return
+        st.download_button(
+            "⬇️ Download PDF", data=pdf, mime="application/pdf",
+            file_name=pdf_file_name(r["Trainer"], raw.get(OBS_DATE_COL), r["Centre"]),
+            key=f"{key_prefix}_pdf_download", type="primary",
+        )
